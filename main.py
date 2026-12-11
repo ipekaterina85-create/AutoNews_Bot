@@ -33,6 +33,10 @@ except Exception:
 BOT_TOKEN = os.environ.get('BOT_TOKEN')
 CHANNEL_ID = os.environ.get('CHANNEL_ID')
 
+# Яндекс Translate (основной переводчик): API-ключ сервисного аккаунта + ID каталога
+YANDEX_API_KEY = os.environ.get('YANDEX_API_KEY', '')
+YANDEX_FOLDER_ID = os.environ.get('YANDEX_FOLDER_ID', '')
+
 CHECK_INTERVAL = int(os.environ.get('CHECK_INTERVAL', 1800))
 NEWS_PER_SOURCE = int(os.environ.get('NEWS_PER_SOURCE', 3))
 MAX_DESCRIPTION_LENGTH = int(os.environ.get('MAX_DESCRIPTION_LENGTH', 600))
@@ -54,11 +58,11 @@ MOSCOW_TZ = timezone(timedelta(hours=3))
 PUBLISH_START_HOUR = int(os.environ.get('PUBLISH_START_HOUR', 7))
 PUBLISH_END_HOUR = int(os.environ.get('PUBLISH_END_HOUR', 24))
 
-# 🕐 ГИБКИЕ ЧАСЫ ПУБЛИКАЦИИ (пиковые часы)
+# 🕐 ЧАСЫ ПУБЛИКАЦИИ
+# Фактически весь активный день (7:00–23:59); ночь 00:00–06:59 закрыта
+# через PUBLISH_START_HOUR. Мёртвых зон внутри дня больше нет.
 PEAK_HOURS = [
-    (7, 10),    # Утренний пик
-    (11, 14),   # Обеденный пик
-    (17, 22),   # Вечерний пик
+    (7, 24),
 ]
 
 # Максимум постов за один цикл
@@ -93,14 +97,15 @@ bot = TeleBot(BOT_TOKEN)
 apihelper.ENABLE_MIDDLEWARE = True
 
 # ============================================
-# УМНЫЙ ПЕРЕВОДЧИК: DeepL → Google → MyMemory
+# УМНЫЙ ПЕРЕВОДЧИК: Яндекс → DeepL → Google → MyMemory
 # ============================================
 
 class SmartTranslator:
-    """Цепочка переводчиков с автоматическим фолбэком.
-    - DeepL (если задан DEEPL_API_KEY) — основной, стабильный, 500k симв/мес бесплатно.
-    - Google — если DeepL нет; при бане (rate limit / 500) уходит на паузу 10 минут.
-    - MyMemory — резервный, режет текст на чанки по 480 символов (его лимит).
+    """Цепочка переводчиков с автоматическим фолбэком:
+    1) Яндекс Translate — основной (API-ключ, 10 млн симв/мес, не банит IP);
+    2) DeepL — резерв (ключ :fx → api-free, заголовок DeepL-Auth-Key);
+    3) Google — страховка (при бане уходит на паузу 10 минут);
+    4) MyMemory — последний шанс (чанки по 480 символов).
     После перевода текст полируется авто-глоссарием."""
 
     def __init__(self):
@@ -109,23 +114,18 @@ class SmartTranslator:
         self.last_call_time = 0
         self.google_pause_until = 0
 
-        self.deepl = None
-        deepl_key = os.environ.get('DEEPL_API_KEY', '')
-        if deepl_key:
-            try:
-                # В разных версиях библиотеки класс зовётся DeeplTranslator или DeepLTranslator
-                try:
-                    from deep_translator import DeeplTranslator
-                except ImportError:
-                    from deep_translator import DeepLTranslator as DeeplTranslator
-                try:
-                    self.deepl = DeeplTranslator(api_key=deepl_key, source='en', target='ru',
-                                                 use_free_api=deepl_key.endswith(':fx'))
-                except TypeError:
-                    self.deepl = DeeplTranslator(api_key=deepl_key, source='en', target='ru')
-                logger.info("✅ DeepL подключён основным переводчиком")
-            except Exception as e:
-                logger.warning(f"DeepL не подключился: {e}")
+        # Яндекс Translate — основной
+        self.yandex = None
+        self.yandex_key = YANDEX_API_KEY
+        self.yandex_folder = YANDEX_FOLDER_ID
+        if self.yandex_key and self.yandex_folder:
+            self.yandex = True
+            logger.info("✅ Яндекс Translate подключён как основной переводчик (API-ключ)")
+
+        # DeepL — резервный
+        self.deepl_key = os.environ.get('DEEPL_API_KEY', '').strip()
+        if self.deepl_key:
+            logger.info("✅ DeepL подключён резервным переводчиком")
 
         # Авто-глоссарий: правит УЖЕ переведённый русский текст
         self.auto_glossary = {
@@ -178,18 +178,22 @@ class SmartTranslator:
 
         result = None
 
-        # 1) DeepL, если задан ключ
-        if self.deepl is not None:
+        # 1) Яндекс Translate — основной
+        if self.yandex is not None:
+            result = self._try_yandex(text, source_lang)
+
+        # 2) DeepL — резерв
+        if result is None and self.deepl_key:
             result = self._try_deepl(text, source_lang)
 
-        # 2) Google, если не на паузе
+        # 3) Google — страховка (если не на паузе)
         if result is None and time.time() >= self.google_pause_until:
             result = self._try_google(text)
             if result is None:
                 self.google_pause_until = time.time() + 600
-                logger.warning("⏸️ Google заблокирован — пауза 10 минут, переходим на MyMemory")
+                logger.warning("⏸️ Google заблокирован — пауза 10 минут, идём ниже по цепочке")
 
-        # 3) MyMemory
+        # 4) MyMemory — последний шанс
         if result is None:
             result = self._try_mymemory(text, source_lang)
 
@@ -200,16 +204,43 @@ class SmartTranslator:
         return self._final_cleanup(self._apply_glossary(result))
 
     # ---------- бэкенды ----------
-    def _try_deepl(self, text, source_lang):
+    def _try_yandex(self, text, source_lang):
+        """Яндекс Translate: 10 млн символов/мес бесплатно, лучший для RU."""
         try:
-            auth_key = os.environ.get('DEEPL_API_KEY', '').strip()
-            if not auth_key:
-                logger.warning("DeepL: переменная DEEPL_API_KEY пуста — пропускаю")
-                return None
+            body = {
+                'folderId': self.yandex_folder,
+                'texts': [text],
+                'targetLanguageCode': 'ru',
+            }
+            src = {'en': 'en', 'ja': 'ja', 'de': 'de', 'fr': 'fr',
+                   'zh': 'zh', 'ko': 'ko', 'ru': 'ru'}.get(source_lang)
+            if src:
+                body['sourceLanguageCode'] = src   # для 'auto' Яндекс определит сам
 
-            # Бесплатный ключ (:fx) → api-free, платный → api
-            base_url = 'https://api-free.deepl.com' if auth_key.endswith(':fx') else 'https://api.deepl.com'
+            response = requests.post(
+                'https://translate.api.cloud.yandex.net/translate/v2/translate',
+                headers={
+                    'Authorization': f'Api-Key {self.yandex_key}',
+                    'Content-Type': 'application/json',
+                },
+                json=body,
+                timeout=15,
+            )
 
+            if response.status_code == 200:
+                translated = response.json().get('translations', [{}])[0].get('text', '')
+                return translated if translated and self._is_russian(translated) else None
+
+            logger.warning(f"Яндекс HTTP {response.status_code}: {response.text[:150]}")
+            return None
+        except Exception as e:
+            logger.warning(f"Яндекс ошибка: {str(e)[:120]}")
+            return None
+
+    def _try_deepl(self, text, source_lang):
+        """DeepL через прямой HTTP: ключ в заголовке DeepL-Auth-Key, free-endpoint для :fx."""
+        try:
+            base_url = 'https://api-free.deepl.com' if self.deepl_key.endswith(':fx') else 'https://api.deepl.com'
             src_map = {'en': 'EN', 'ja': 'JA', 'ru': 'RU', 'de': 'DE',
                        'fr': 'FR', 'zh': 'ZH', 'ko': 'KO'}
             source = src_map.get(source_lang, 'EN')
@@ -217,8 +248,7 @@ class SmartTranslator:
             response = requests.post(
                 f"{base_url}/v2/translate",
                 headers={
-                    # ⬇️ ГЛАВНОЕ: ключ в заголовке, как требует DeepL
-                    'Authorization': f'DeepL-Auth-Key {auth_key}',
+                    'Authorization': f'DeepL-Auth-Key {self.deepl_key}',
                     'Content-Type': 'application/x-www-form-urlencoded',
                 },
                 data={
@@ -326,7 +356,7 @@ translator = None
 if ENABLE_TRANSLATION:
     try:
         translator = SmartTranslator()
-        logger.info("✅ SmartTranslator инициализирован (цепочка: DeepL → Google → MyMemory)")
+        logger.info("✅ SmartTranslator инициализирован (цепочка: Яндекс → DeepL → Google → MyMemory)")
     except Exception as e:
         logger.error(f"❌ Ошибка инициализации переводчика: {e}")
         translator = None
@@ -503,7 +533,7 @@ CATEGORIES = {
         'keywords': ['lada', 'лада', 'ваз', 'уаз', 'камаз', 'aurus', 'москвич',
                      'автоваз', 'россия', 'российский', 'chery', 'haval', 'geely',
                      'штраф', 'пдд', 'гибдд', 'отзыв', 'дилер', 'акциз'],
-        'emoji': '🇷', 'name': 'Россия'
+        'emoji': '🇷🇺', 'name': 'Россия'
     },
     'cis': {
         'keywords': ['беларусь', 'белоруссия', 'казахстан', 'армения',
@@ -514,12 +544,12 @@ CATEGORIES = {
     'china': {
         'keywords': ['china', 'chinese', 'китай', 'китайский', 'byd', 'chery',
                      'geely', 'hongqi', 'zeekr', 'li auto', 'nio', 'xpeng', 'avatr', 'jac'],
-        'emoji': '🇨', 'name': 'Китай'
+        'emoji': '🇨🇳', 'name': 'Китай'
     },
     'japan': {
         'keywords': ['japan', 'japanese', 'япония', 'японский', 'toyota', 'honda',
                      'nissan', 'mazda', 'subaru', 'lexus', 'mitsubishi', 'suzuki'],
-        'emoji': '🇯', 'name': 'Япония'
+        'emoji': '🇯🇵', 'name': 'Япония'
     },
     'korea': {
         'keywords': ['korea', 'korean', 'корея', 'корейский', 'hyundai', 'kia',
@@ -593,7 +623,7 @@ def calculate_news_score(entry, feed_info):
 
 
 def get_news_category(entry, feed_info):
-    """ИСПРАВЛЕНО: категория берётся из источника/страны, а не по ключевым словам
+    """Категория берётся из источника/страны, а не по ключевым словам
     в иностранных лентах (иначе статья Autocar про Chery улетала в «Россия»)."""
     # 1. Явная категория источника
     if 'category' in feed_info and feed_info['category'] in CATEGORIES:
@@ -1009,7 +1039,7 @@ def format_message(entry, feed_info, score, category):
     # Рейтинг на экране не выше 10.0
     display_score = min(score, 10.0)
 
-    # БЕЗ строки «ГОРЯЧАЯ НОВОСТЬ» — пост начинается сразу с заголовка
+    # Пост начинается сразу с флага и заголовка (без «ГОРЯЧАЯ НОВОСТЬ»)
     message = f"{cat_emoji} *{translated_title}*\n\n"
     if translated_summary:
         message += f"{translated_summary}\n\n"
@@ -1394,7 +1424,7 @@ def fetch_and_publish():
             error_count += 1
             continue
 
-    logger.info(f" Итог: ✅{new_count} | 🇷{russian_count} | СНГ{cis_count} | 🌍{foreign_count} | 🏁{motorsport_count} | ⏭️{skipped_count} | ❌{error_count}")
+    logger.info(f" Итог: ✅{new_count} | 🇷🇺{russian_count} | СНГ{cis_count} | 🌍{foreign_count} | 🏁{motorsport_count} | ⏭️{skipped_count} | ❌{error_count}")
     logger.info(f"📊 Опубликовано в этом цикле: {posts_published_today}")
     logger.info(f"📊 Всего сегодня: {load_daily_post_count()}/{DAILY_POST_LIMIT}")
     return new_count, error_count
@@ -1403,21 +1433,19 @@ def fetch_and_publish():
 def send_startup_message():
     try:
         now_moscow = datetime.now(MOSCOW_TZ).strftime('%H:%M МСК')
-        peak_hours_str = ', '.join([f"{start}:00-{end}:00" for start, end in PEAK_HOURS])
 
         startup_message = (
             "🤖 *Auto imPulse News Bot запущен!*\n\n"
             f"📡 Источников: {len(RSS_FEEDS)} (Россия, Китай, Япония, Корея, СНГ, UK, USA, мир)\n"
             f"⏱️ Интервал: {CHECK_INTERVAL // 60} мин\n"
             f"📈 Мин. рейтинг: {MIN_SCORE}/10\n"
-            f"🌐 Перевод: {'✅ цепочка DeepL → Google → MyMemory' if ENABLE_TRANSLATION else '❌'}\n"
+            f"🌐 Перевод: {'✅ Яндекс → DeepL → Google → MyMemory' if ENABLE_TRANSLATION else '❌'}\n"
             f"🚫 Англопосты при сбое перевода: {'разрешены' if PUBLISH_UNTRANSLATED else 'запрещены'}\n"
             f"🖼️ Изображения: {'✅' if ENABLE_IMAGES else '❌'}\n"
             f"🏷️ Хештеги: {'✅' if ENABLE_HASHTAGS else '❌'}\n"
             f"🏁 Лимит спорта: {MOTORSPORT_DAILY_LIMIT}/сутки\n"
             f"📊 Дневной лимит постов: {DAILY_POST_LIMIT}/сутки\n"
             f"📝 Постов за цикл: {MAX_POSTS_PER_CYCLE}\n"
-            f"⏰ Пиковые часы: {peak_hours_str}\n"
             f"🌙 Публикация: {PUBLISH_START_HOUR}:00 - {PUBLISH_END_HOUR}:00 МСК\n"
             f" Текущее время: {now_moscow}\n\n"
             f"🕐 {datetime.now(MOSCOW_TZ).strftime('%Y-%m-%d %H:%M:%S МСК')}"
